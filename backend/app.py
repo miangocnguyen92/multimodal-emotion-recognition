@@ -5,6 +5,7 @@ Run from the project root (the folder that contains backend/ and frontend/):
     uvicorn backend.app:app --reload
 Then open http://127.0.0.1:8000
 """
+import time
 from contextlib import asynccontextmanager
 from pathlib import Path
 
@@ -85,6 +86,10 @@ def delete_chat(chat_id: int):
 class NewMessage(BaseModel):
     text: str = Field(..., min_length=1, max_length=4000)
     source: str = "typed"                  # 'typed' | 'spoken'
+    duration: float | None = Field(None, ge=0, le=3600)   # seconds of speech
+    emotions: dict[str, float] | None = None          # combined result, already shown to the user
+    voice_emotions: dict[str, float] | None = None    # tone of voice only (spoken messages)
+    text_emotions: dict[str, float] | None = None     # words only
 
 
 @app.post("/api/chats/{chat_id}/messages")
@@ -93,20 +98,35 @@ def send_message(chat_id: int, req: NewMessage):
     chat = db.get_chat(chat_id)
     if not chat:
         raise HTTPException(404, "Chat not found")
-    history = [{"role": m["role"], "content": m["content"]}
-               for m in db.messages(chat_id, limit=ai.HISTORY_TURNS)]
-    user_msg_id = db.add_message(chat_id, "user", req.text.strip(),
-                                 "spoken" if req.source == "spoken" else "typed")
-    prompt = ([{"role": "system", "content": ai.system_prompt(chat["agent_name"], chat["gender"], chat["personality"])}]
-              + history + [{"role": "user", "content": req.text.strip()}])
+    past = db.messages(chat_id)
+    history = [{"role": m["role"], "content": m["content"]} for m in past[-ai.HISTORY_TURNS:]]
+    earlier_emotions = [m["emotions"] for m in past if m["role"] == "user" and m["emotions"]]
+    text = req.text.strip()
+    spoken = req.source == "spoken"
+    user_msg_id = db.add_message(chat_id, "user", text, "spoken" if spoken else "typed",
+                                 round(req.duration, 1) if spoken and req.duration else None)
+    if req.emotions:
+        # the browser already analysed voice + words while you were talking: save it straight away
+        current_emotions = ai.normalise(req.emotions)
+        db.set_emotions(user_msg_id, current_emotions)
+    else:
+        current_emotions = ai.quick_text_emotion(text)
+    voice = ai.normalise(req.voice_emotions) if req.voice_emotions else None
+    words = ai.normalise(req.text_emotions) if req.text_emotions else None
+    prompt = ai.build_prompt(chat, history, text, current_emotions, earlier_emotions, voice, words)
 
     def generate():
-        reply = ""
+        reply, t0, first = "", time.perf_counter(), None
         try:
             for piece in ai.stream_reply(prompt):
+                if first is None:
+                    first = time.perf_counter() - t0
                 reply += piece
                 yield piece
         finally:
+            total = time.perf_counter() - t0
+            print(f"[timing] LLM: first words after {first or 0:.1f}s, full reply {total:.1f}s "
+                  f"({len(reply.split())} words)", flush=True)
             if reply.strip():
                 db.add_message(chat_id, "assistant", reply.strip())
 
@@ -131,7 +151,11 @@ class TextIn(BaseModel):
 
 @app.post("/api/emotion")
 def emotion_from_text(req: TextIn):
+    if not ai.is_ready("text_emotion"):          # still loading: answer at once instead of making the chat wait
+        return {"emotions": None, "loading": True}
+    t0 = time.perf_counter()
     p = ai.safe(ai.text_emotion, req.text)
+    print(f"[timing] Text emotion: {time.perf_counter() - t0:.1f}s", flush=True)
     if p is None:
         return JSONResponse(status_code=500, content={"error": "text emotion model failed, see terminal"})
     return {"emotions": p}
@@ -139,10 +163,20 @@ def emotion_from_text(req: TextIn):
 
 @app.post("/api/transcribe")
 def transcribe(audio: UploadFile = File(...)):
+    t0 = time.perf_counter()
+    data = audio.file.read()
     try:
-        audio_np = ai.decode_audio_bytes(audio.file.read())
-        text = ai.transcribe(audio_np)
-        print(f"Transcript ({len(audio_np) / 16000:.1f}s):", text, flush=True)
+        audio_np = ai.decode_audio_bytes(data)
+    except Exception as e:
+        # empty or cut-off recording (e.g. mic stopped right away): not a crash, just nothing heard
+        print(f"Could not read the recording ({len(data)} bytes): {type(e).__name__}: {e}", flush=True)
+        return {"text": ""}
+    if len(audio_np) < 16000 * 0.3:              # under 0.3 s of sound
+        return {"text": ""}
+    try:
+        text = ai.transcribe_audio(data, audio_np)
+        print(f"[timing] Whisper: {len(audio_np) / 16000:.1f}s of speech transcribed in "
+              f"{time.perf_counter() - t0:.1f}s -> {text!r}", flush=True)
         return {"text": text}
     except Exception as e:
         import traceback
@@ -152,7 +186,12 @@ def transcribe(audio: UploadFile = File(...)):
 
 @app.post("/api/voice-emotion")
 def voice_emotion(audio: UploadFile = File(...)):
-    p = ai.safe(lambda: ai.voice_emotion(ai.decode_audio_bytes(audio.file.read())))
+    if not ai.is_ready("voice_emotion"):
+        return {"emotions": None, "loading": True}
+    t0 = time.perf_counter()
+    data = audio.file.read()
+    p = ai.safe(lambda: ai.voice_emotion(ai.decode_audio_bytes(data))) if len(data) > 1000 else None
+    print(f"[timing] Voice emotion: {time.perf_counter() - t0:.1f}s", flush=True)
     return {"emotions": p}
 
 
@@ -197,6 +236,22 @@ def dashboard(days: int = 7):
             })
     moments.sort(key=lambda m: abs(m["from"] - m["to"]), reverse=True)
 
+    # strongest single difficult feeling in each chat ("Sad peak in ...")
+    peaks = []
+    for c in scored:
+        tl, best = c["timeline"], None
+        for i, e in enumerate(tl):
+            for k in NEGATIVE:
+                if e.get(k, 0) >= 0.5 and (best is None or e[k] > best[2]):
+                    best = (i, k, e[k])
+        if best:
+            last = tl[-1]
+            peaks.append({"kind": "peak", "chat_id": c["id"], "title": c["title"], "emotion": best[1],
+                          "value": round(best[2], 2), "index": best[0] + 1, "of": len(tl),
+                          "ended": max(last, key=last.get)})
+    peaks.sort(key=lambda m: m["value"], reverse=True)
+    moments = moments[:2] + peaks[:2]
+
     return {
         "kpis": {
             "chats": len(chats),
@@ -208,7 +263,7 @@ def dashboard(days: int = 7):
         "overall": overall,
         "chats": [{k: c[k] for k in ("id", "title", "agent_name", "updated_at", "mix", "top_emotion")}
                   for c in scored],
-        "moments": moments[:4],
+        "moments": moments,
     }
 
 

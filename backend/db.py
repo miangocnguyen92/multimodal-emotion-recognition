@@ -25,6 +25,7 @@ CREATE TABLE IF NOT EXISTS messages (
     role        TEXT NOT NULL,          -- 'user' | 'assistant'
     content     TEXT NOT NULL,
     source      TEXT,                   -- 'typed' | 'spoken' (user messages only)
+    duration    REAL,                   -- seconds of speech (spoken messages only)
     emotions    TEXT,                   -- JSON {"happy": 0.1, ...} (user messages only)
     created_at  TEXT NOT NULL
 );
@@ -52,6 +53,10 @@ def connect():
 def init():
     with connect() as con:
         con.executescript(SCHEMA)
+        # upgrade diaries created by an older version of the app
+        cols = [r[1] for r in con.execute("PRAGMA table_info(messages)")]
+        if "duration" not in cols:
+            con.execute("ALTER TABLE messages ADD COLUMN duration REAL")
 
 
 # ---------------- chats ----------------
@@ -98,11 +103,13 @@ def messages(chat_id: int, limit: int | None = None) -> list[dict]:
     return out
 
 
-def add_message(chat_id: int, role: str, content: str, source: str | None = None) -> int:
+def add_message(chat_id: int, role: str, content: str, source: str | None = None,
+                duration: float | None = None) -> int:
     with connect() as con:
         t = now()
-        cur = con.execute("INSERT INTO messages (chat_id, role, content, source, created_at) VALUES (?,?,?,?,?)",
-                          (chat_id, role, content, source, t))
+        cur = con.execute(
+            "INSERT INTO messages (chat_id, role, content, source, duration, created_at) VALUES (?,?,?,?,?,?)",
+            (chat_id, role, content, source, duration, t))
         con.execute("UPDATE chats SET updated_at=? WHERE id=?", (t, chat_id))
         if role == "user":   # the first thing the user says becomes the chat title
             title = content if len(content) <= 40 else content[:38].rsplit(" ", 1)[0] + "…"
